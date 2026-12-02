@@ -21,7 +21,7 @@ export function sessionControllers(
   const unlink: RequestHandler = async (_req, res) => {
     res.set("Cache-Control", "no-store");
     await sessions.unlink(res.locals.auth.userId, res.locals.auth.token);
-    res.json({ status: "disconnected" });
+    res.json({ status: "disconnected", connectionStatus: "unlinked" });
   };
   return { link, status, unlink };
 }

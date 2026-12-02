@@ -35,6 +35,7 @@ type Session = {
   timer?: ReturnType<typeof setTimeout>;
   reconnectTimer?: ReturnType<typeof setTimeout>;
   reconnectAttempts?: number;
+  connectionFailures?: number;
   removed?: boolean;
   opening?: Promise<void>;
   credentialWrite?: Promise<void>;
@@ -250,6 +251,7 @@ export function createSessionManager(options: {
                   return;
                 }
               }
+              if (stopping || s.removed || s.socket !== socket) return;
               s.jid = jid;
               s.connected = true;
               s.reconnectAttempts = 0;
@@ -278,6 +280,7 @@ export function createSessionManager(options: {
             });
         }
         if (update.connection === "close") {
+          if (!s.connected) s.connectionFailures = (s.connectionFailures ?? 0) + 1;
           s.connected = false;
           s.socket = undefined;
           socket.ev.off("creds.update", onCreds);
@@ -330,6 +333,7 @@ export function createSessionManager(options: {
               : new Error("WhatsApp connection failed");
           finishQr(s, connectionError);
         } else {
+          s.connectionFailures = (s.connectionFailures ?? 0) + 1;
           scheduleReconnect(s);
         }
       })
@@ -423,15 +427,43 @@ export function createSessionManager(options: {
     status(userId: string) {
       userId = requireUserId(userId);
       const failure = failures.get(userId);
-      return failure
-        ? { status: "failed" as const, reason: failure }
-        : stateOf(sessions.get(userId));
+      const session = sessions.get(userId);
+      // Preserve the existing pairing states while exposing the account's
+      // independent connection state for the admin interface.
+      const connectionStatus = session?.connected && session.socket
+        ? "connected" as const
+        : session?.jid && !session.removed
+          ? "linked" as const
+          : "unlinked" as const;
+      return {
+        ...(failure ? { status: "failed" as const, reason: failure } : stateOf(session)),
+        connectionStatus,
+      };
     },
     socket(userId: string) {
       const s = sessions.get(requireUserId(userId));
       if (!s?.connected || !s.socket)
         throw new HttpError(503, "WhatsApp client is not connected");
       return s.socket;
+    },
+    async waitForSocket(userId: string, signal?: AbortSignal) {
+      userId = requireUserId(userId);
+      await this.start();
+      const session = sessions.get(userId);
+      if (!session?.jid || session.removed)
+        throw new HttpError(409, "No WhatsApp account linked", false);
+      const failuresAtStart = session.connectionFailures ?? 0;
+      if (!session.connected && !session.socket && !session.opening) void open(session);
+      while (true) {
+        if (signal?.aborted) throw new HttpError(503, "Request disconnected", true);
+        if (stopping) throw new HttpError(503, "Service stopping", true);
+        if ((session.connectionFailures ?? 0) !== failuresAtStart)
+          throw new HttpError(503, "WhatsApp connection attempt failed", true);
+        if (session.removed || sessions.get(userId) !== session)
+          throw new HttpError(409, "No WhatsApp account linked", false);
+        if (session.connected && session.socket) return session.socket;
+        await new Promise<void>((resolve) => setTimeout(resolve, 250));
+      }
     },
     async unlink(userId: string, token: string) {
       userId = requireUserId(userId);
@@ -487,4 +519,8 @@ export function stopWhatsApp() {
 }
 export function getWhatsAppSocket(userId: string) {
   return whatsAppSessions().socket(userId);
+}
+
+export function waitForWhatsAppSocket(userId: string, signal?: AbortSignal) {
+  return whatsAppSessions().waitForSocket(userId, signal);
 }

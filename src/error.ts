@@ -6,12 +6,14 @@ export class HttpError extends Error {
   constructor(
     public statusCode: number,
     message: string,
+    public retryable?: boolean,
   ) {
     super(message);
   }
 }
 /** Translate failures to HTTP responses without exposing unexpected internal errors. */
 export const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
+  if (res.headersSent || res.destroyed) return;
   const status =
     err instanceof HttpError
       ? err.statusCode
@@ -23,6 +25,7 @@ export const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
   res.status(status).json({
     success: false,
     message: status === 500 ? "Internal server error" : err.message,
+    ...(err instanceof HttpError && err.retryable !== undefined ? { retryable: err.retryable } : {}),
   });
 };
 /** Stop the request before sending if any route validator rejected its content. */
@@ -34,6 +37,7 @@ export const handleValidationErrors: RequestHandler = (req, res, next) => {
       .json({
         success: false,
         message: "Invalid publishing request",
+        retryable: false,
         errors: errors.array(),
       });
     return;

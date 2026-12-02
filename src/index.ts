@@ -13,18 +13,21 @@ import {
 import { checkMessageMiddleware } from "./middleware/whatsapp.js";
 import { handleValidationErrors } from "./error.js";
 import { sendAnnouncement } from "./controllers/whatsapp.js";
+import { publishDeadline } from "./middleware/publish-deadline.js";
 
 // Validate the destination before starting either service.
 groupId();
 await startWhatsApp();
+// Bound publishing requests and cancel pending connection waits on disconnect.
+app.use(publishDeadline());
 // Machine publishing has a separate credential; user session routes retain user authentication.
 app.post(
   "/api/whatsapp/publish",
   serviceTokenMiddleware,
   express.json({ limit: "64kb" }),
-  servicePublisherMiddleware,
   checkMessageMiddleware,
   handleValidationErrors,
+  servicePublisherMiddleware,
   sendAnnouncement,
 );
 // Verify access before parsing content; the router then validates and sends it.

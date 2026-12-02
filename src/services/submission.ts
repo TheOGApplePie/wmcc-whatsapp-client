@@ -18,7 +18,7 @@ export interface SendingSocket {
  * Send once and wait for WhatsApp to acknowledge the matching message ID.
  * Success confirms submission, not recipient delivery or reading. A timeout leaves
  * submission uncertain, so this function deliberately does not retry.
- * @param timeoutMs Acknowledgement deadline, measured from listener registration.
+ * @param timeoutMs Acknowledgement deadline, measured after the send operation finishes.
  */
 export async function submitMessage(
   sock: SendingSocket,
@@ -27,40 +27,49 @@ export async function submitMessage(
   timeoutMs = 15_000,
 ) {
   const id = generateMessageIDV2();
-  let timer: ReturnType<typeof setTimeout>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let onAck: (node: BinaryNode) => void;
   let onClose: () => void;
   // Register before sending so a fast acknowledgement cannot be missed.
-  const ack = new Promise<void>((resolve, reject) => {
+  const ack = new Promise<HttpError | undefined>((resolve) => {
     onAck = ({ attrs }) => {
       if (attrs.id !== id) return;
       if (attrs.error)
-        reject(new HttpError(502, "WhatsApp rejected message submission"));
-      else resolve();
+        resolve(new HttpError(502, "WhatsApp rejected message submission", true));
+      else resolve(undefined);
     };
     onClose = () =>
-      reject(
-        new HttpError(503, "WhatsApp disconnected; submission unconfirmed"),
+      resolve(
+        new HttpError(503, "WhatsApp disconnected; submission unconfirmed", false),
       );
-    timer = setTimeout(
-      () =>
-        reject(
-          new HttpError(
-            504,
-            "WhatsApp acknowledgement timed out; submission unconfirmed",
-          ),
-        ),
-      timeoutMs,
-    );
     sock.ws.on("CB:ack,class:message", onAck);
     sock.ws.on("close", onClose);
   });
   try {
-    await Promise.all([sock.sendMessage(jid, content, { messageId: id }), ack]);
+    // Do not return while Baileys may still submit the message, including while
+    // it is downloading or uploading media. The listener captures early acks.
+    await sock.sendMessage(jid, content, { messageId: id });
+    const result = await Promise.race([
+      ack,
+      new Promise<HttpError>((resolve) => {
+        timer = setTimeout(
+          () => resolve(new HttpError(
+            504,
+            "WhatsApp acknowledgement timed out; submission unconfirmed",
+            false,
+          )),
+          timeoutMs,
+        );
+      }),
+    ]);
+    if (result) throw result;
     return { id, status: "acknowledged" as const };
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(502, "WhatsApp message submission failed; submission unconfirmed", false);
   } finally {
     // Release per-request listeners and timers on success, rejection, or timeout.
-    clearTimeout(timer!);
+    clearTimeout(timer);
     sock.ws.off("CB:ack,class:message", onAck!);
     sock.ws.off("close", onClose!);
   }
