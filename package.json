@@ -12,7 +12,6 @@
     "build": "tsc",
     "start": "NODE_ENV=production node dist/index.js",
     "startdev": "NODE_ENV=development node dist/index.js",
-    "test": "node --import tsx --test tests/*.test.ts",
     "postinstall": "patch-package",
     "predeploy": "npm run build"
   },

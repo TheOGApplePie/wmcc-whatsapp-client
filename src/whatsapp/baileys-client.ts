@@ -2,6 +2,7 @@ import makeWASocket, {
   DisconnectReason,
   jidNormalizedUser,
   useMultiFileAuthState,
+  type WAVersion,
 } from "@whiskeysockets/baileys";
 import { authDirectory } from "../config.js";
 import { HttpError } from "../error.js";
@@ -10,6 +11,7 @@ import {
   type WhatsAppOwnership,
 } from "../services/ownership.js";
 import { createSessionStore, requireUserId } from "./session-store.js";
+import { createWaVersionResolver } from "./wa-version.js";
 
 type Socket = ReturnType<typeof makeWASocket>;
 export type SessionState =
@@ -50,7 +52,10 @@ export function createSessionManager(options: {
   root: string;
   makeSocket?: (
     state: Awaited<ReturnType<typeof useMultiFileAuthState>>["state"],
+    version?: WAVersion,
   ) => Socket;
+  resolveVersion?: () => Promise<WAVersion | undefined>;
+  logDisconnect?: (event: { event: string; userId: string; statusCode: number | null; version: WAVersion | null; wasConnected: boolean; willReconnect: boolean }) => void;
   loadAuth?: typeof useMultiFileAuthState;
   linkingMs?: number;
   qrWaitMs?: number;
@@ -65,7 +70,9 @@ export function createSessionManager(options: {
   const cleanups = new Map<string, Promise<void>>();
   const makeSocket =
     options.makeSocket ??
-    ((auth) => makeWASocket({ auth, markOnlineOnConnect: false }));
+    ((auth, version) => makeWASocket({ auth, markOnlineOnConnect: false, ...(version ? { version } : {}) }));
+  const resolveVersion = options.resolveVersion ?? createWaVersionResolver();
+  const logDisconnect = options.logDisconnect ?? ((event) => console.warn(JSON.stringify(event)));
   const loadAuth = options.loadAuth ?? useMultiFileAuthState;
   let started: Promise<void> | undefined;
   let stopping = false;
@@ -177,7 +184,9 @@ export function createSessionManager(options: {
       const { state, saveCreds } = await loadAuth(store.directory(s.userId));
       // DELETE may have completed while auth files were loading.
       if (stopping || s.removed || (!s.linking && !s.jid)) return;
-      const socket = makeSocket(state);
+      const version = await resolveVersion();
+      if (stopping || s.removed || (!s.linking && !s.jid)) return;
+      const socket = makeSocket(state, version);
       s.socket = socket;
       // Baileys emits this whenever credentials or Signal keys change. Do not
       // filter these writes: every key is required for a future reconnect.
@@ -280,6 +289,7 @@ export function createSessionManager(options: {
             });
         }
         if (update.connection === "close") {
+          const wasConnected = s.connected;
           if (!s.connected) s.connectionFailures = (s.connectionFailures ?? 0) + 1;
           s.connected = false;
           s.socket = undefined;
@@ -293,6 +303,14 @@ export function createSessionManager(options: {
             DisconnectReason.badSession,
             DisconnectReason.forbidden,
           ].includes(code as DisconnectReason);
+          logDisconnect({
+            event: "whatsapp.disconnected",
+            userId: s.userId,
+            statusCode: typeof code === "number" ? code : null,
+            version: version ?? null,
+            wasConnected,
+            willReconnect: !mustRelink && (!s.linking || code === DisconnectReason.restartRequired),
+          });
           if (mustRelink) {
             void remove(s, false);
           } else if (code === DisconnectReason.restartRequired && s.linking) {
