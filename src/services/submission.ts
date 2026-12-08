@@ -35,12 +35,12 @@ export async function submitMessage(
     onAck = ({ attrs }) => {
       if (attrs.id !== id) return;
       if (attrs.error)
-        resolve(new HttpError(502, "WhatsApp rejected message submission", true));
+        resolve(new HttpError(502, "WhatsApp rejected message submission", true, "WHATSAPP_SUBMISSION_REJECTED"));
       else resolve(undefined);
     };
     onClose = () =>
       resolve(
-        new HttpError(503, "WhatsApp disconnected; submission unconfirmed", false),
+        new HttpError(503, "WhatsApp disconnected; submission unconfirmed", false, "WHATSAPP_SUBMISSION_UNCONFIRMED"),
       );
     sock.ws.on("CB:ack,class:message", onAck);
     sock.ws.on("close", onClose);
@@ -57,6 +57,7 @@ export async function submitMessage(
             504,
             "WhatsApp acknowledgement timed out; submission unconfirmed",
             false,
+            "WHATSAPP_SUBMISSION_UNCONFIRMED",
           )),
           timeoutMs,
         );
@@ -66,7 +67,7 @@ export async function submitMessage(
     return { id, status: "acknowledged" as const };
   } catch (error) {
     if (error instanceof HttpError) throw error;
-    throw new HttpError(502, "WhatsApp message submission failed; submission unconfirmed", false);
+    throw new HttpError(502, "WhatsApp message submission failed; submission unconfirmed", false, "WHATSAPP_SUBMISSION_UNCONFIRMED");
   } finally {
     // Release per-request listeners and timers on success, rejection, or timeout.
     clearTimeout(timer);

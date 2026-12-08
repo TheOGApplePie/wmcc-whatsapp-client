@@ -14,6 +14,7 @@ export function publishDeadline(timeoutMs = 60_000): RequestHandler {
           success: false,
           message: "WhatsApp request timed out; submission unconfirmed. Check WhatsApp before sending again; an in-progress send may still complete.",
           retryable: false,
+          code: "WHATSAPP_SUBMISSION_UNCONFIRMED",
         });
       }
     }, timeoutMs) : undefined;

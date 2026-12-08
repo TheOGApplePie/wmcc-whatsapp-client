@@ -7,6 +7,7 @@ export class HttpError extends Error {
     public statusCode: number,
     message: string,
     public retryable?: boolean,
+    public code?: string,
   ) {
     super(message);
   }
@@ -25,6 +26,7 @@ export const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
   res.status(status).json({
     success: false,
     message: status === 500 ? "Internal server error" : err.message,
+    ...(err instanceof HttpError && err.code ? { code: err.code } : {}),
     ...(err instanceof HttpError && err.retryable !== undefined ? { retryable: err.retryable } : {}),
   });
 };

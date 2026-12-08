@@ -55,7 +55,15 @@ export function createSessionManager(options: {
     version?: WAVersion,
   ) => Socket;
   resolveVersion?: () => Promise<WAVersion | undefined>;
-  logDisconnect?: (event: { event: string; userId: string; statusCode: number | null; version: WAVersion | null; wasConnected: boolean; willReconnect: boolean }) => void;
+  logDisconnect?: (event: {
+    event: string;
+    userId: string;
+    statusCode: number | null;
+    reason?: "status_ack_error";
+    version: WAVersion | null;
+    wasConnected: boolean;
+    willReconnect: boolean;
+  }) => void;
   loadAuth?: typeof useMultiFileAuthState;
   linkingMs?: number;
   qrWaitMs?: number;
@@ -194,6 +202,14 @@ export function createSessionManager(options: {
         s.credentialWrite = (s.credentialWrite ?? Promise.resolve())
           .then(saveCreds)
           .catch(() => {
+            console.error(JSON.stringify({
+              event: "whatsapp.credentials_write_failed",
+              userId: s.userId,
+              hasLinkedSession: Boolean(s.jid),
+            }));
+            // A storage error does not invalidate an established WhatsApp login.
+            // Keep the socket and let the next credentials update attempt the write.
+            if (s.jid) return;
             finishQr(
               s,
               new HttpError(503, "WhatsApp credential persistence failed"),
@@ -221,12 +237,20 @@ export function createSessionManager(options: {
           const jid = jidNormalizedUser(
             state.creds.me?.id ?? socket.user?.id ?? "",
           );
-          if (!/^\d+@s\.whatsapp\.net$/.test(jid)) {
-            void remove(s, false);
-            return;
-          }
-          if (s.jid && s.jid !== jid) {
-            void remove(s, false);
+          if (!/^\d+@s\.whatsapp\.net$/.test(jid) || (s.jid && s.jid !== jid)) {
+            if (s.jid) {
+              // Keep the saved login, but never publish through an unverified socket.
+              s.connected = false;
+              s.connectionFailures = (s.connectionFailures ?? 0) + 1;
+              closeSocket(s);
+              console.error(JSON.stringify({
+                event: "whatsapp.session_identity_unverified",
+                userId: s.userId,
+              }));
+              scheduleReconnect(s);
+            } else {
+              void remove(s, false);
+            }
             return;
           }
           // The socket is authenticated. Persisting the directory is enough to
@@ -295,18 +319,21 @@ export function createSessionManager(options: {
           s.socket = undefined;
           socket.ev.off("creds.update", onCreds);
           socket.ev.off("connection.update", onUpdate);
-          const code = (
-            update.lastDisconnect?.error as { output?: { statusCode?: number } }
-          )?.output?.statusCode;
-          const mustRelink = [
-            DisconnectReason.loggedOut,
-            DisconnectReason.badSession,
-            DisconnectReason.forbidden,
-          ].includes(code as DisconnectReason);
+          const error = update.lastDisconnect?.error as {
+            output?: { statusCode?: number };
+            data?: { tag?: string; attrs?: { class?: string } };
+          } | undefined;
+          const code = error?.output?.statusCode;
+          // Baileys also uses badSession for generic stream failures. Retry
+          // saved sessions unless WhatsApp rejects the login or requests pairing.
+          const statusAckError =
+            error?.data?.tag === "ack" && error.data.attrs?.class === "status";
+          const mustRelink = code === DisconnectReason.loggedOut;
           logDisconnect({
             event: "whatsapp.disconnected",
             userId: s.userId,
             statusCode: typeof code === "number" ? code : null,
+            ...(statusAckError ? { reason: "status_ack_error" } : {}),
             version: version ?? null,
             wasConnected,
             willReconnect: !mustRelink && (!s.linking || code === DisconnectReason.restartRequired),
@@ -469,17 +496,29 @@ export function createSessionManager(options: {
       await this.start();
       const session = sessions.get(userId);
       if (!session?.jid || session.removed)
-        throw new HttpError(409, "No WhatsApp account linked", false);
+        throw new HttpError(
+          409, "No WhatsApp account linked", false, "WHATSAPP_RELINK_REQUIRED",
+        );
       const failuresAtStart = session.connectionFailures ?? 0;
-      if (!session.connected && !session.socket && !session.opening) void open(session);
+      // Leave time to return a retryable pre-send error before the HTTP deadline.
+      const reconnectDeadline = performance.now() + 45_000;
+      if (!session.connected && !session.socket && !session.opening && !session.reconnectTimer)
+        void open(session);
       while (true) {
         if (signal?.aborted) throw new HttpError(503, "Request disconnected", true);
         if (stopping) throw new HttpError(503, "Service stopping", true);
-        if ((session.connectionFailures ?? 0) !== failuresAtStart)
-          throw new HttpError(503, "WhatsApp connection attempt failed", true);
         if (session.removed || sessions.get(userId) !== session)
-          throw new HttpError(409, "No WhatsApp account linked", false);
+          throw new HttpError(
+            409, "No WhatsApp account linked", false, "WHATSAPP_RELINK_REQUIRED",
+          );
         if (session.connected && session.socket) return session.socket;
+        if (
+          (session.connectionFailures ?? 0) !== failuresAtStart ||
+          performance.now() >= reconnectDeadline
+        )
+          throw new HttpError(
+            503, "WhatsApp is reconnecting", true, "WHATSAPP_RECONNECTING",
+          );
         await new Promise<void>((resolve) => setTimeout(resolve, 250));
       }
     },
@@ -507,12 +546,13 @@ export function createSessionManager(options: {
       stopping = true;
       await started;
       for (const s of sessions.values()) {
+        const abandonedPairing = s.linking && !s.jid;
         s.linking = false;
         s.connected = false;
         closeSocket(s);
         finishQr(s, new HttpError(503, "Service stopping"));
         await s.credentialWrite;
-        if (!s.jid) {
+        if (abandonedPairing) {
           await store.remove(s.userId);
         }
       }
